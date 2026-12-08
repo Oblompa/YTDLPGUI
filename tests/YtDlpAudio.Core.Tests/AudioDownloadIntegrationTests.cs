@@ -33,6 +33,9 @@ public class AudioDownloadIntegrationTests
 
         public Task<string?> GetYtDlpVersionAsync(CancellationToken ct = default) =>
             Task.FromResult<string?>("2026.01.01");
+
+        public Task<YtDlpUpdateCheck?> CheckYtDlpUpdateAsync(CancellationToken ct = default) =>
+            Task.FromResult<YtDlpUpdateCheck?>(null);
     }
 
     private sealed class FakeAuthManager(AuthStatus status) : IAuthManager

@@ -105,6 +105,13 @@ public partial class MainViewModel : ObservableObject
                     ? $"Ready. Signed in as {AuthStatus.AccountName} ({AuthStatus.DisplayMode})"
                     : "Ready. Operating in Guest Mode.";
             }
+
+            // Non-blocking: an outdated yt-dlp is the main cause of failed YouTube
+            // downloads, so refresh it quietly in the background after the UI is up.
+            if (Dependencies.YtDlpInstalled)
+            {
+                _startupUpdateTask = CheckForYtDlpUpdateInBackgroundAsync();
+            }
         }
         catch (Exception ex)
         {
@@ -113,6 +120,36 @@ public partial class MainViewModel : ObservableObject
         finally
         {
             IsBusy = false;
+        }
+    }
+
+    private Task? _startupUpdateTask;
+
+    /// <summary>Exposes the background yt-dlp update check started during initialization (mainly for tests).</summary>
+    public Task StartupUpdateCheckTask => _startupUpdateTask ?? Task.CompletedTask;
+
+    private async Task CheckForYtDlpUpdateInBackgroundAsync()
+    {
+        try
+        {
+            var check = await _dependencyManager.CheckYtDlpUpdateAsync();
+            if (check is null || !check.UpdateAvailable)
+            {
+                return;
+            }
+
+            StatusMessage = $"yt-dlp update available ({check.LocalVersion} → {check.LatestVersion}). Updating in background...";
+            _logger.LogInformation("yt-dlp update available: {Local} → {Latest}. Updating.", check.LocalVersion, check.LatestVersion);
+
+            bool updated = await _dependencyManager.UpdateYtDlpAsync();
+            Dependencies = await _dependencyManager.CheckStatusAsync();
+            StatusMessage = updated
+                ? $"yt-dlp updated to {Dependencies.YtDlpVersion}."
+                : $"yt-dlp update to {check.LatestVersion} failed. Keeping version {check.LocalVersion}.";
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "yt-dlp startup update check failed.");
         }
     }
 

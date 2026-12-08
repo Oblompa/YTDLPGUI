@@ -12,6 +12,7 @@ public class DependencyManager : IDependencyManager
     private const string YtDlpChecksumUrl = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS";
     private const string FFmpegDownloadUrl = "https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip";
     private const string DenoDownloadUrl = "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip";
+    private const string YtDlpLatestReleaseApiUrl = "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest";
     private static readonly Version MinimumDenoVersion = new(2, 3, 0);
 
     private readonly HttpClient _httpClient;
@@ -143,6 +144,67 @@ public class DependencyManager : IDependencyManager
     {
         if (!File.Exists(YtDlpPath)) return null;
         return await ExecuteVersionCommandAsync(YtDlpPath, "--version", ct);
+    }
+
+    public async Task<YtDlpUpdateCheck?> CheckYtDlpUpdateAsync(CancellationToken ct = default)
+    {
+        string? localVersion = await GetYtDlpVersionAsync(ct);
+        if (string.IsNullOrWhiteSpace(localVersion))
+        {
+            return null; // Nothing installed yet; provisioning handles first download.
+        }
+
+        string? latestVersion = await GetLatestYtDlpReleaseVersionAsync(ct);
+        if (string.IsNullOrWhiteSpace(latestVersion))
+        {
+            return null; // Network/API unavailable; stay silent rather than nag.
+        }
+
+        return new YtDlpUpdateCheck(IsNewerVersion(localVersion, latestVersion), localVersion, latestVersion);
+    }
+
+    /// <summary>
+    /// Compares date-style yt-dlp versions (e.g. "2026.12.06"). Returns true when
+    /// <paramref name="remote"/> is strictly newer than <paramref name="local"/>.
+    /// </summary>
+    public static bool IsNewerVersion(string? local, string? remote)
+    {
+        if (string.IsNullOrWhiteSpace(local) || string.IsNullOrWhiteSpace(remote))
+        {
+            return false;
+        }
+
+        if (Version.TryParse(local.Trim(), out var localVersion) && Version.TryParse(remote.Trim(), out var remoteVersion))
+        {
+            return remoteVersion > localVersion;
+        }
+
+        return false;
+    }
+
+    private async Task<string?> GetLatestYtDlpReleaseVersionAsync(CancellationToken ct)
+    {
+        try
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, YtDlpLatestReleaseApiUrl);
+            request.Headers.UserAgent.ParseAdd("YtDlpAudio");
+            using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseContentRead, ct);
+            if (!response.IsSuccessStatusCode)
+            {
+                return null;
+            }
+
+            string json = await response.Content.ReadAsStringAsync(ct);
+            using var document = System.Text.Json.JsonDocument.Parse(json);
+            return document.RootElement.TryGetProperty("tag_name", out var tagElement)
+                ? tagElement.GetString()
+                : null;
+        }
+        catch (Exception)
+        {
+            // Offline or rate-limited: the update check is best effort and must never break startup.
+            return null;
+        }
     }
 
     public async Task<string?> GetFFmpegVersionAsync(CancellationToken ct = default)

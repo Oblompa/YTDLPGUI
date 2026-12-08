@@ -24,9 +24,15 @@ public class MainViewModelQueueTests
             IProgress<ProvisioningProgress>? progress = null,
             CancellationToken ct = default) => Task.FromResult(true);
 
+        public int UpdateCallCount { get; private set; }
+
         public Task<bool> UpdateYtDlpAsync(
             IProgress<ProvisioningProgress>? progress = null,
-            CancellationToken ct = default) => Task.FromResult(true);
+            CancellationToken ct = default)
+        {
+            UpdateCallCount++;
+            return Task.FromResult(true);
+        }
 
         public Task<bool> EnsureDenoAsync(
             IProgress<ProvisioningProgress>? progress = null,
@@ -34,6 +40,11 @@ public class MainViewModelQueueTests
 
         public Task<string?> GetYtDlpVersionAsync(CancellationToken ct = default) =>
             Task.FromResult<string?>("test");
+
+        public YtDlpUpdateCheck? UpdateCheckResult { get; set; }
+
+        public Task<YtDlpUpdateCheck?> CheckYtDlpUpdateAsync(CancellationToken ct = default) =>
+            Task.FromResult(UpdateCheckResult);
     }
 
     private sealed class TestAuthManager : IAuthManager
@@ -119,6 +130,46 @@ public class MainViewModelQueueTests
             new MetadataCleaner(),
             new AudioDownloadService(runner, dependencies),
             new TestSettingsService());
+    }
+
+    private static MainViewModel CreateViewModelWithDependencies(TestDependencyManager dependencies) => new(
+        dependencies,
+        new TestAuthManager(),
+        new MockYtDlpRunner(),
+        new TestSearchService(),
+        new MetadataCleaner(),
+        new AudioDownloadService(new MockYtDlpRunner(), dependencies),
+        new TestSettingsService());
+
+    [Fact]
+    public async Task InitializeAsync_WhenYtDlpUpdateAvailable_UpdatesYtDlpInBackground()
+    {
+        var dependencies = new TestDependencyManager
+        {
+            UpdateCheckResult = new YtDlpUpdateCheck(true, "2026.08.19", "2026.12.06")
+        };
+        var viewModel = CreateViewModelWithDependencies(dependencies);
+
+        await viewModel.InitializeCommand.ExecuteAsync(null);
+        await viewModel.StartupUpdateCheckTask;
+
+        Assert.Equal(1, dependencies.UpdateCallCount);
+        Assert.Contains("updated", viewModel.StatusMessage, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task InitializeAsync_WhenYtDlpUpToDate_DoesNotUpdate()
+    {
+        var dependencies = new TestDependencyManager
+        {
+            UpdateCheckResult = new YtDlpUpdateCheck(false, "2026.12.06", "2026.12.06")
+        };
+        var viewModel = CreateViewModelWithDependencies(dependencies);
+
+        await viewModel.InitializeCommand.ExecuteAsync(null);
+        await viewModel.StartupUpdateCheckTask;
+
+        Assert.Equal(0, dependencies.UpdateCallCount);
     }
 
     private static JsonElement ParseJson(string json)

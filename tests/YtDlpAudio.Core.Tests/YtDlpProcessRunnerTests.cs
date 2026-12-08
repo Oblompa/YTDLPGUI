@@ -32,6 +32,9 @@ public class YtDlpProcessRunnerTests
 
         public Task<string?> GetYtDlpVersionAsync(CancellationToken ct = default) =>
             Task.FromResult<string?>("test");
+
+        public Task<YtDlpUpdateCheck?> CheckYtDlpUpdateAsync(CancellationToken ct = default) =>
+            Task.FromResult<YtDlpUpdateCheck?>(null);
     }
 
     [Fact]

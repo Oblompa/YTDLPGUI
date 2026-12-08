@@ -12,6 +12,12 @@ public record DependencyStatus(
     public bool AllReady => YtDlpInstalled && FFmpegInstalled && DenoInstalled;
 }
 
+public record YtDlpUpdateCheck(
+    bool UpdateAvailable,
+    string? LocalVersion,
+    string? LatestVersion
+);
+
 public record ProvisioningProgress(
     string CurrentStep,
     double PercentComplete,
@@ -32,4 +38,5 @@ public interface IDependencyManager
     Task<bool> UpdateYtDlpAsync(IProgress<ProvisioningProgress>? progress = null, CancellationToken ct = default);
     Task<bool> EnsureDenoAsync(IProgress<ProvisioningProgress>? progress = null, CancellationToken ct = default);
     Task<string?> GetYtDlpVersionAsync(CancellationToken ct = default);
+    Task<YtDlpUpdateCheck?> CheckYtDlpUpdateAsync(CancellationToken ct = default);
 }
