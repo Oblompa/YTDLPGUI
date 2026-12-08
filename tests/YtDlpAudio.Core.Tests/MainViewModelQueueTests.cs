@@ -118,7 +118,34 @@ public class MainViewModelQueueTests
             throw new NotSupportedException();
     }
 
-    private static MainViewModel CreateViewModel(IYtDlpRunner runner, TestSearchService? search = null)
+    private sealed class TestSavedQueueService : ISavedQueueService
+    {
+        public SavedQueueSnapshot? SnapshotToReturn { get; set; }
+        public SavedQueueSnapshot? LastSaved { get; private set; }
+        public int SaveCallCount { get; private set; }
+        public int ClearCallCount { get; private set; }
+
+        public Task<SavedQueueSnapshot?> LoadAsync(CancellationToken ct = default) =>
+            Task.FromResult(SnapshotToReturn);
+
+        public Task SaveAsync(SavedQueueSnapshot snapshot, CancellationToken ct = default)
+        {
+            LastSaved = snapshot;
+            SaveCallCount++;
+            return Task.CompletedTask;
+        }
+
+        public Task ClearAsync(CancellationToken ct = default)
+        {
+            ClearCallCount++;
+            return Task.CompletedTask;
+        }
+    }
+
+    private static MainViewModel CreateViewModel(
+        IYtDlpRunner runner,
+        TestSearchService? search = null,
+        ISavedQueueService? savedQueue = null)
     {
         var dependencies = new TestDependencyManager();
         var auth = new TestAuthManager();
@@ -129,7 +156,8 @@ public class MainViewModelQueueTests
             search ?? new TestSearchService(),
             new MetadataCleaner(),
             new AudioDownloadService(runner, dependencies),
-            new TestSettingsService());
+            new TestSettingsService(),
+            savedQueue);
     }
 
     private static MainViewModel CreateViewModelWithDependencies(TestDependencyManager dependencies) => new(
@@ -482,6 +510,182 @@ public class MainViewModelQueueTests
         Assert.Equal("video-id", track.Id);
         Assert.Equal("Single Song", track.Title);
         Assert.Equal("Artist", track.OutputFolderName);
+    }
+
+    private static SavedQueueSnapshot CreateSavedSnapshot(params SavedQueueItem[] items) =>
+        new(DateTimeOffset.UtcNow, items);
+
+    private static SavedQueueItem CreateSavedItem(
+        string id,
+        DownloadState state,
+        bool isSelected = true,
+        string title = "Saved Song") => new(
+        id,
+        title,
+        "Saved Artist",
+        $"https://www.youtube.com/watch?v={id}",
+        IsPlaylist: false,
+        IsSelected: isSelected,
+        "Saved Artist",
+        TimeSpan.FromSeconds(90),
+        null,
+        state,
+        null);
+
+    [Fact]
+    public async Task InitializeAsync_WithSavedQueue_RestoresRowsPreservingStates()
+    {
+        var savedQueue = new TestSavedQueueService
+        {
+            SnapshotToReturn = CreateSavedSnapshot(
+                CreateSavedItem("a", DownloadState.Queued),
+                CreateSavedItem("b", DownloadState.Completed),
+                CreateSavedItem("c", DownloadState.Failed, isSelected: false))
+        };
+        var viewModel = CreateViewModel(new MockYtDlpRunner(), savedQueue: savedQueue);
+
+        await viewModel.InitializeCommand.ExecuteAsync(null);
+
+        Assert.Equal(3, viewModel.QueueTracks.Count);
+        Assert.Equal(DownloadState.Queued, viewModel.QueueTracks[0].State);
+        Assert.Equal(DownloadState.Completed, viewModel.QueueTracks[1].State);
+        Assert.Equal(DownloadState.Failed, viewModel.QueueTracks[2].State);
+        Assert.False(viewModel.QueueTracks[2].IsSelected);
+        Assert.Equal("Saved Song", viewModel.QueueTracks[0].Title);
+        Assert.Contains("Restored", viewModel.StatusMessage, StringComparison.OrdinalIgnoreCase);
+        // Restoring must not immediately trigger an autosave of the same data.
+        Assert.Equal(0, savedQueue.SaveCallCount);
+    }
+
+    [Fact]
+    public async Task InitializeAsync_WithoutSavedQueue_KeepsQueueEmpty()
+    {
+        var viewModel = CreateViewModel(new MockYtDlpRunner(), savedQueue: new TestSavedQueueService());
+
+        await viewModel.InitializeCommand.ExecuteAsync(null);
+
+        Assert.Empty(viewModel.QueueTracks);
+    }
+
+    [Fact]
+    public async Task PrepareForCloseAsync_WhenQueueEmpty_ClearsSavedSnapshotAndAllowsClose()
+    {
+        var savedQueue = new TestSavedQueueService();
+        var viewModel = CreateViewModel(new MockYtDlpRunner(), savedQueue: savedQueue);
+
+        bool proceed = await viewModel.PrepareForCloseAsync();
+
+        Assert.True(proceed);
+        Assert.Equal(1, savedQueue.ClearCallCount);
+        Assert.Null(savedQueue.LastSaved);
+    }
+
+    [Fact]
+    public async Task PrepareForCloseAsync_WhenAllCompleted_ClearsSavedSnapshotAndAllowsClose()
+    {
+        var savedQueue = new TestSavedQueueService();
+        var viewModel = CreateViewModel(new MockYtDlpRunner(), savedQueue: savedQueue);
+        var completedTrack = CreateTrack("Done one", selectedForDownload: true);
+        completedTrack.State = DownloadState.Completed;
+        viewModel.QueueTracks.Add(completedTrack);
+
+        bool proceed = await viewModel.PrepareForCloseAsync();
+
+        Assert.True(proceed);
+        Assert.Equal(1, savedQueue.ClearCallCount);
+    }
+
+    [Fact]
+    public async Task PrepareForCloseAsync_WithoutPromptHandler_SavesSnapshotByDefault()
+    {
+        var savedQueue = new TestSavedQueueService();
+        var viewModel = CreateViewModel(new MockYtDlpRunner(), savedQueue: savedQueue);
+        viewModel.QueueTracks.Add(CreateTrack("Pending", selectedForDownload: true));
+
+        bool proceed = await viewModel.PrepareForCloseAsync();
+
+        Assert.True(proceed);
+        Assert.NotNull(savedQueue.LastSaved);
+        Assert.Single(savedQueue.LastSaved.Items);
+        Assert.Equal(0, savedQueue.ClearCallCount);
+    }
+
+    [Fact]
+    public async Task PrepareForCloseAsync_UserCancels_DoesNotSaveAndBlocksClose()
+    {
+        var savedQueue = new TestSavedQueueService();
+        var viewModel = CreateViewModel(new MockYtDlpRunner(), savedQueue: savedQueue);
+        viewModel.QueueTracks.Add(CreateTrack("Pending", selectedForDownload: true));
+        viewModel.RequestQueueSaveOnCloseConfirmation += (_, _) =>
+            Task.FromResult(QueueSavePromptResult.Cancel);
+
+        bool proceed = await viewModel.PrepareForCloseAsync();
+
+        Assert.False(proceed);
+        Assert.Null(savedQueue.LastSaved);
+        Assert.Equal(0, savedQueue.ClearCallCount);
+    }
+
+    [Fact]
+    public async Task PrepareForCloseAsync_UserDiscards_ClearsSnapshot()
+    {
+        var savedQueue = new TestSavedQueueService();
+        var viewModel = CreateViewModel(new MockYtDlpRunner(), savedQueue: savedQueue);
+        viewModel.QueueTracks.Add(CreateTrack("Pending", selectedForDownload: true));
+        viewModel.RequestQueueSaveOnCloseConfirmation += (_, _) =>
+            Task.FromResult(QueueSavePromptResult.Discard);
+
+        bool proceed = await viewModel.PrepareForCloseAsync();
+
+        Assert.True(proceed);
+        Assert.Equal(1, savedQueue.ClearCallCount);
+        Assert.Null(savedQueue.LastSaved);
+    }
+
+    [Fact]
+    public async Task PrepareForCloseAsync_SavesSnapshotWithPromptCountsAndActiveStatesNormalized()
+    {
+        var savedQueue = new TestSavedQueueService();
+        var viewModel = CreateViewModel(new MockYtDlpRunner(), savedQueue: savedQueue);
+        viewModel.QueueTracks.Add(CreateTrack("Pending", selectedForDownload: true));
+        viewModel.QueueTracks.Add(new TrackItemViewModel
+        {
+            Title = "Busy",
+            Url = "https://www.youtube.com/watch?v=busy",
+            State = DownloadState.Downloading
+        });
+
+        int? askedUnfinishedCount = null;
+        viewModel.RequestQueueSaveOnCloseConfirmation += (count, _) =>
+        {
+            askedUnfinishedCount = count;
+            return Task.FromResult(QueueSavePromptResult.Save);
+        };
+
+        bool proceed = await viewModel.PrepareForCloseAsync();
+
+        Assert.True(proceed);
+        Assert.Equal(2, askedUnfinishedCount);
+        Assert.NotNull(savedQueue.LastSaved);
+        Assert.Equal(2, savedQueue.LastSaved.Items.Count);
+        // An in-flight download cannot be resumed; it must be saved as Queued.
+        Assert.Contains(savedQueue.LastSaved.Items, i => i.State == DownloadState.Queued);
+        Assert.DoesNotContain(savedQueue.LastSaved.Items,
+            i => i.State is DownloadState.Downloading or DownloadState.Analyzing);
+    }
+
+    [Fact]
+    public async Task QueueMutation_SchedulesDebouncedAutosave()
+    {
+        var savedQueue = new TestSavedQueueService();
+        var viewModel = CreateViewModel(new MockYtDlpRunner(), savedQueue: savedQueue);
+
+        viewModel.QueueTracks.Add(CreateTrack("Autosaved", selectedForDownload: true));
+        await Task.Delay(MainViewModel.AutosaveDebounceMilliseconds + 500);
+
+        Assert.True(savedQueue.SaveCallCount >= 1);
+        Assert.NotNull(savedQueue.LastSaved);
+        Assert.Single(savedQueue.LastSaved.Items);
     }
 
     [Fact]

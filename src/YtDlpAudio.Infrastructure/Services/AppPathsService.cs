@@ -10,6 +10,7 @@ public class AppPathsService : IAppPathsService
     public string AuthDirectory => Path.Combine(BaseDataDirectory, "auth");
     public string LogsDirectory => Path.Combine(BaseDataDirectory, "logs");
     public string SettingsFilePath => Path.Combine(BaseDataDirectory, "settings.json");
+    public string SavedQueueFilePath => Path.Combine(BaseDataDirectory, "saved-queue.json");
     public string DefaultDownloadsDirectory { get; }
 
     public AppPathsService(bool? forcePortable = null, string? customAppDir = null)

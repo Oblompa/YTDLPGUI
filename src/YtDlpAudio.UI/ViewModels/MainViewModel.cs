@@ -1,4 +1,6 @@
 using System.Collections.ObjectModel;
+using System.Collections.Specialized;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Text.Json;
 using CommunityToolkit.Mvvm.ComponentModel;
@@ -19,9 +21,13 @@ public partial class MainViewModel : ObservableObject
     private readonly IMetadataCleaner _cleaner;
     private readonly AudioDownloadService _downloadService;
     private readonly ISettingsService _settingsService;
+    private readonly ISavedQueueService? _savedQueueService;
     private readonly ILogger<MainViewModel> _logger;
 
     private CancellationTokenSource? _downloadCts;
+    private CancellationTokenSource? _autosaveCts;
+    /// <summary>Quiet period after a queue mutation before an autosave is written (tested via this constant).</summary>
+    public const int AutosaveDebounceMilliseconds = 2000;
 
     [ObservableProperty] private string _inputText = string.Empty;
     [ObservableProperty] private SearchFilterType _searchFilter = SearchFilterType.Tracks;
@@ -51,6 +57,9 @@ public partial class MainViewModel : ObservableObject
     public event Func<Task>? RequestLoginDialog;
     public event Func<int, Task<bool>>? RequestClearQueueConfirmation;
 
+    /// <summary>Asks the user whether to save an unfinished queue on close (Yes/No/Cancel).</summary>
+    public event Func<int, bool, Task<QueueSavePromptResult>>? RequestQueueSaveOnCloseConfirmation;
+
     public MainViewModel(
         IDependencyManager dependencyManager,
         IAuthManager authManager,
@@ -59,6 +68,7 @@ public partial class MainViewModel : ObservableObject
         IMetadataCleaner cleaner,
         AudioDownloadService downloadService,
         ISettingsService settingsService,
+        ISavedQueueService? savedQueueService = null,
         ILogger<MainViewModel>? logger = null)
     {
         _dependencyManager = dependencyManager;
@@ -68,7 +78,132 @@ public partial class MainViewModel : ObservableObject
         _cleaner = cleaner;
         _downloadService = downloadService;
         _settingsService = settingsService;
+        _savedQueueService = savedQueueService;
         _logger = logger ?? Microsoft.Extensions.Logging.Abstractions.NullLogger<MainViewModel>.Instance;
+
+        QueueTracks.CollectionChanged += OnQueueTracksChanged;
+        foreach (var track in QueueTracks)
+        {
+            track.PropertyChanged += OnQueueTrackItemChanged;
+        }
+    }
+
+    private void OnQueueTracksChanged(object? sender, NotifyCollectionChangedEventArgs e)
+    {
+        if (e.OldItems is not null)
+        {
+            foreach (TrackItemViewModel old in e.OldItems)
+            {
+                old.PropertyChanged -= OnQueueTrackItemChanged;
+            }
+        }
+
+        if (e.NewItems is not null)
+        {
+            foreach (TrackItemViewModel added in e.NewItems)
+            {
+                added.PropertyChanged += OnQueueTrackItemChanged;
+            }
+        }
+
+        ScheduleQueueAutosave();
+    }
+
+    private void OnQueueTrackItemChanged(object? sender, PropertyChangedEventArgs e) =>
+        ScheduleQueueAutosave();
+
+    private bool _suppressAutosave;
+
+    private void ScheduleQueueAutosave()
+    {
+        if (_savedQueueService is null || _suppressAutosave)
+        {
+            return;
+        }
+
+        var previous = Interlocked.Exchange(ref _autosaveCts, null);
+        previous?.Cancel();
+        previous?.Dispose();
+
+        var cts = new CancellationTokenSource();
+        _autosaveCts = cts;
+
+        _ = SaveQueueSnapshotAfterDebounceAsync(cts.Token);
+    }
+
+    private async Task SaveQueueSnapshotAfterDebounceAsync(CancellationToken ct)
+    {
+        try
+        {
+            await Task.Delay(AutosaveDebounceMilliseconds, ct);
+            await SaveQueueSnapshotAsync();
+            _logger.LogDebug("Autosaved queue snapshot ({Count} item(s)).", QueueTracks.Count);
+        }
+        catch (OperationCanceledException)
+        {
+            // A newer queue change superseded this save; its own timer will persist the latest state.
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Queue autosave failed.");
+        }
+    }
+
+    private async Task RestoreSavedQueueAsync()
+    {
+        if (_savedQueueService is null)
+        {
+            return;
+        }
+
+        SavedQueueSnapshot? snapshot;
+        try
+        {
+            snapshot = await _savedQueueService.LoadAsync();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Could not load the saved queue; starting fresh.");
+            return;
+        }
+
+        if (snapshot is null || snapshot.Items.Count == 0)
+        {
+            return;
+        }
+
+        _suppressAutosave = true;
+        try
+        {
+            foreach (var item in snapshot.Items)
+            {
+                QueueTracks.Add(new TrackItemViewModel
+                {
+                    Id = item.Id,
+                    Title = item.Title,
+                    Artist = item.Artist,
+                    Url = item.Url,
+                    IsPlaylist = item.IsPlaylist,
+                    IsSelected = item.IsSelected,
+                    OutputFolderName = item.OutputFolderName,
+                    Duration = item.Duration,
+                    ThumbnailUrl = item.ThumbnailUrl,
+                    // Defensive: a hand-edited file could carry an active state that cannot be resumed.
+                    State = IsActiveDownloadState(item.State) ? DownloadState.Queued : item.State,
+                    ErrorMessage = item.ErrorMessage
+                });
+            }
+        }
+        finally
+        {
+            _suppressAutosave = false;
+        }
+
+        _logger.LogInformation(
+            "Restored {Count} queue item(s) from the snapshot saved at {SavedAt}.",
+            snapshot.Items.Count,
+            snapshot.SavedAt);
+        StatusMessage = $"Restored {snapshot.Items.Count} queue item(s) from your previous session.";
     }
 
     [RelayCommand]
@@ -105,6 +240,9 @@ public partial class MainViewModel : ObservableObject
                     ? $"Ready. Signed in as {AuthStatus.AccountName} ({AuthStatus.DisplayMode})"
                     : "Ready. Operating in Guest Mode.";
             }
+
+            // Restore a queue saved by a previous (possibly crashed) session.
+            await RestoreSavedQueueAsync();
 
             // Non-blocking: an outdated yt-dlp is the main cause of failed YouTube
             // downloads, so refresh it quietly in the background after the UI is up.
@@ -1044,6 +1182,125 @@ public partial class MainViewModel : ObservableObject
         await _settingsService.SaveSettingsAsync(settings);
     }
 
+    /// <summary>Runs just before the window closes: saves or clears the queue snapshot per the user's choice.</summary>
+    /// <returns>True to allow closing, false to abort (user chose Cancel or the prompt was declined).</returns>
+    public async Task<bool> PrepareForCloseAsync()
+    {
+        try
+        {
+            await SaveCurrentSettingsAsync();
+
+            if (_savedQueueService is null)
+            {
+                return true;
+            }
+
+            bool hasUnfinished = QueueTracks.Any(t => t.State != DownloadState.Completed);
+            if (QueueTracks.Count == 0 || !hasUnfinished)
+            {
+                // Nothing worth restoring next time.
+                await _savedQueueService.ClearAsync();
+                return true;
+            }
+
+            if (IsDownloadingQueue)
+            {
+                // Non-blocking: downloads are cancelled by the app shutting down.
+                _downloadCts?.Cancel();
+            }
+
+            if (RequestQueueSaveOnCloseConfirmation is null)
+            {
+                await SaveQueueSnapshotAsync();
+                return true;
+            }
+
+            var answer = await RequestQueueSaveOnCloseConfirmation.Invoke(
+                QueueTracks.Count(t => t.State != DownloadState.Completed),
+                IsDownloadingQueue);
+
+            switch (answer)
+            {
+                case QueueSavePromptResult.Cancel:
+                    return false;
+                case QueueSavePromptResult.Save:
+                    await SaveQueueSnapshotAsync();
+                    return true;
+                case QueueSavePromptResult.Discard:
+                    await _savedQueueService.ClearAsync();
+                    return true;
+                default:
+                    return true;
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Queue persistence during close failed; closing anyway.");
+            return true;
+        }
+    }
+
+    private Task SaveQueueSnapshotAsync()
+    {
+        if (_savedQueueService is null)
+        {
+            return Task.CompletedTask;
+        }
+
+        var snapshot = new SavedQueueSnapshot(
+            DateTimeOffset.UtcNow,
+            QueueTracks
+                .Select(NormalizeForSave)
+                .ToList());
+        return _savedQueueService.SaveAsync(snapshot);
+    }
+
+    private static SavedQueueItem NormalizeForSave(TrackItemViewModel track) => new(
+        track.Id,
+        track.Title,
+        track.Artist,
+        track.Url,
+        track.IsPlaylist,
+        track.IsSelected,
+        track.OutputFolderName,
+        track.Duration,
+        track.ThumbnailUrl,
+        // In-flight work cannot be resumed; the row comes back as Queued for retry.
+        IsActiveDownloadState(track.State) ? DownloadState.Queued : track.State,
+        track.ErrorMessage);
+
+    /// <summary>Best-effort synchronous save for crash handlers. Never throws.</summary>
+    public void SaveQueueSnapshotBestEffort()
+    {
+        try
+        {
+            if (_savedQueueService is null || QueueTracks.Count == 0)
+            {
+                return;
+            }
+
+            var snapshot = new SavedQueueSnapshot(
+                DateTimeOffset.UtcNow,
+                QueueTracks.Select(NormalizeForSave).ToList());
+            SaveQueueSnapshotSync(snapshot);
+        }
+        catch
+        {
+            // Crash handler: nothing useful to do here.
+        }
+    }
+
+    private void SaveQueueSnapshotSync(SavedQueueSnapshot snapshot)
+    {
+        if (_savedQueueService is null)
+        {
+            return;
+        }
+
+        // Run the async service synchronously since we are in a crash path.
+        _savedQueueService.SaveAsync(snapshot).GetAwaiter().GetResult();
+    }
+
     [RelayCommand]
     public async Task BrowseOutputFolderAsync()
     {
@@ -1105,4 +1362,17 @@ public partial class MainViewModel : ObservableObject
             or DownloadState.ExtractingAudio
             or DownloadState.Tagging
             or DownloadState.EmbeddingThumbnail;
+}
+
+/// <summary>User's choice when closing with an unfinished download queue.</summary>
+public enum QueueSavePromptResult
+{
+    /// <summary>Save the queue so it is restored next start.</summary>
+    Save,
+
+    /// <summary>Discard the saved queue (it will not be restored).</summary>
+    Discard,
+
+    /// <summary>Abort the close operation.</summary>
+    Cancel
 }

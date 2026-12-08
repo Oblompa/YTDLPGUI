@@ -8,6 +8,7 @@ public interface IAppPathsService
     string AuthDirectory { get; }
     string LogsDirectory { get; }
     string SettingsFilePath { get; }
+    string SavedQueueFilePath { get; }
     string DefaultDownloadsDirectory { get; }
     void EnsureDirectories();
 }

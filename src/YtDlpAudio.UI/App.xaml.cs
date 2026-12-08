@@ -15,10 +15,24 @@ namespace YtDlpAudio.UI;
 public partial class App : Application
 {
     private ServiceProvider? _serviceProvider;
+    private MainViewModel? _mainViewModel;
 
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
+
+        // Crash safety net: persist the current queue best-effort so it can be restored.
+        DispatcherUnhandledException += OnDispatcherUnhandledException;
+        AppDomain.CurrentDomain.UnhandledException += (_, args) =>
+        {
+            Log.Fatal(args.ExceptionObject as Exception, "Fatal unhandled exception (AppDomain).");
+            SaveQueueBestEffort();
+        };
+        TaskScheduler.UnobservedTaskException += (_, args) =>
+        {
+            Log.Error(args.Exception, "Unobserved task exception.");
+            args.SetObserved();
+        };
 
         try
         {
@@ -49,6 +63,7 @@ public partial class App : Application
 
             services.AddSingleton<IAppPathsService>(appPaths);
             services.AddSingleton<ISettingsService, JsonSettingsService>();
+            services.AddSingleton<ISavedQueueService, JsonSavedQueueService>();
             services.AddSingleton<IDependencyManager>(_ => new DependencyManager(appPaths));
             services.AddSingleton<WebView2AuthManager>(_ => new WebView2AuthManager(appPaths));
             services.AddSingleton<IAuthManager>(sp => sp.GetRequiredService<WebView2AuthManager>());
@@ -64,6 +79,7 @@ public partial class App : Application
 
             _serviceProvider = services.BuildServiceProvider();
 
+            _mainViewModel = _serviceProvider.GetRequiredService<MainViewModel>();
             var mainWindow = _serviceProvider.GetRequiredService<MainWindow>();
             mainWindow.Show();
         }
@@ -77,6 +93,24 @@ public partial class App : Application
                 MessageBoxButton.OK,
                 MessageBoxImage.Error);
             Shutdown(-1);
+        }
+    }
+
+    private void OnDispatcherUnhandledException(object sender, System.Windows.Threading.DispatcherUnhandledExceptionEventArgs e)
+    {
+        Log.Fatal(e.Exception, "Fatal unhandled dispatcher exception.");
+        SaveQueueBestEffort();
+    }
+
+    private void SaveQueueBestEffort()
+    {
+        try
+        {
+            _mainViewModel?.SaveQueueSnapshotBestEffort();
+        }
+        catch
+        {
+            // Best-effort only; never mask the original crash.
         }
     }
 
