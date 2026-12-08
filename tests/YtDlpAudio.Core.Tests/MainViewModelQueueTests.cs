@@ -386,7 +386,35 @@ public class MainViewModelQueueTests
     }
 
     [Fact]
-    public async Task SubmitInputAsync_QueuesSingleTrackMetadataForVideoUrl()
+    public async Task AddSearchResultToQueueAsync_NormalizesEntryUrlsToYouTubeMusic()
+    {
+        var runner = new MockYtDlpRunner
+        {
+            QueryMetadataHandler = (_, _, _, _) => Task.FromResult(ParseJson("""
+                {
+                  "entries": [
+                    { "id": "track1", "title": "Track One", "uploader": "Artist One",
+                      "url": "https://www.youtube.com/watch?v=track1" },
+                    { "id": "track2", "title": "Track Two", "uploader": "Artist Two" }
+                  ],
+                  "title": "Mixed Playlist"
+                }
+                """))
+        };
+        var viewModel = CreateViewModel(runner);
+        var playlist = new SearchResultItemViewModel(new SearchResultItem(
+            "playlist", "Playlist", "Owner", null, 2, null,
+            "https://www.youtube.com/playlist?list=playlist", SearchResultType.Playlist));
+
+        await viewModel.AddSearchResultToQueueAsync(playlist);
+
+        Assert.Equal(2, viewModel.QueueTracks.Count);
+        Assert.Equal("https://music.youtube.com/watch?v=track1", viewModel.QueueTracks[0].Url);
+        Assert.Equal("https://music.youtube.com/watch?v=track2", viewModel.QueueTracks[1].Url);
+    }
+
+    [Fact]
+    public async Task SubmitInputAsync_QueuesSingleTrackMetadataForYouTubeMusicUrl()
     {
         var runner = new MockYtDlpRunner
         {
@@ -395,7 +423,7 @@ public class MainViewModelQueueTests
                 """))
         };
         var viewModel = CreateViewModel(runner);
-        viewModel.InputText = "https://www.youtube.com/watch?v=video-id";
+        viewModel.InputText = "https://music.youtube.com/watch?v=video-id";
 
         await viewModel.SubmitInputAsync();
 
@@ -403,5 +431,28 @@ public class MainViewModelQueueTests
         Assert.Equal("video-id", track.Id);
         Assert.Equal("Single Song", track.Title);
         Assert.Equal("Artist", track.OutputFolderName);
+    }
+
+    [Fact]
+    public async Task SubmitInputAsync_RejectsDirectYouTubeVideoUrl()
+    {
+        bool metadataQueried = false;
+        var runner = new MockYtDlpRunner
+        {
+            QueryMetadataHandler = (_, _, _, _) =>
+            {
+                metadataQueried = true;
+                return Task.FromResult(ParseJson(
+                    """{ "id": "video-id", "title": "Video", "uploader": "Channel" }"""));
+            }
+        };
+        var viewModel = CreateViewModel(runner);
+        viewModel.InputText = "https://www.youtube.com/watch?v=video-id";
+
+        await viewModel.SubmitInputAsync();
+
+        Assert.Empty(viewModel.QueueTracks);
+        Assert.False(metadataQueried);
+        Assert.Contains("YouTube video links are not queued", viewModel.StatusMessage);
     }
 }

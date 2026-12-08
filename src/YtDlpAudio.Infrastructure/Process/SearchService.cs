@@ -8,6 +8,7 @@ namespace YtDlpAudio.Infrastructure.Process;
 public class SearchService : ISearchService
 {
     private const string AccountPlaylistsUrl = "https://www.youtube.com/feed/playlists";
+    private const string YouTubeMusicSongsSearchFilter = "EgWKAQIIAWoKEAoQAxAEEAkQBQ==";
 
     private readonly IYtDlpRunner _runner;
     private readonly IAuthManager? _authManager;
@@ -48,7 +49,9 @@ public class SearchService : ISearchService
         }
         else
         {
-            searchTarget = $"ytsearch{maxResults}:{cleanQuery}";
+            searchTarget =
+                $"https://music.youtube.com/search?q={Uri.EscapeDataString(cleanQuery)}&sp={Uri.EscapeDataString(YouTubeMusicSongsSearchFilter)}";
+            playlistEnd = maxResults;
         }
 
         string? cookiesPath = null;
@@ -69,7 +72,7 @@ public class SearchService : ISearchService
                 isFlatPlaylist: true,
                 ct,
                 playlistEnd);
-            return ParseSearchResults(root, filter);
+            return ParseSearchResults(root, filter, filter == SearchFilterType.Tracks ? "YouTube Music" : null);
         }
         finally
         {
@@ -195,31 +198,48 @@ public class SearchService : ISearchService
         return sanitized;
     }
 
-    private static IReadOnlyList<SearchResultItem> ParseSearchResults(JsonElement root, SearchFilterType filter)
+    private static IReadOnlyList<SearchResultItem> ParseSearchResults(
+        JsonElement root,
+        SearchFilterType filter,
+        string? source = null)
     {
         var items = new List<SearchResultItem>();
 
         if (!root.TryGetProperty("entries", out var entries) || entries.ValueKind != JsonValueKind.Array)
         {
             // Single entry fallback
-            var singleItem = ParseSingleEntry(root, filter);
+            var singleItem = ParseSingleEntry(root, filter, source);
             if (singleItem != null) items.Add(singleItem);
             return items;
         }
 
         foreach (var entry in entries.EnumerateArray())
         {
-            var item = ParseSingleEntry(entry, filter);
+            var item = ParseSingleEntry(entry, filter, source);
             if (item != null)
             {
                 items.Add(item);
             }
         }
 
+        if (filter == SearchFilterType.Tracks && items.Any(item => item.IsVideoVersion))
+        {
+            // Prefer audio-oriented entries: OrderBy is a stable sort, so
+            // video uploads (official videos, music videos, live edits with
+            // clip intros) move to the bottom without being dropped — some
+            // songs only exist as a video upload.
+            items = items
+                .OrderBy(item => item.IsVideoVersion)
+                .ToList();
+        }
+
         return items;
     }
 
-    private static SearchResultItem? ParseSingleEntry(JsonElement entry, SearchFilterType filter)
+    private static SearchResultItem? ParseSingleEntry(
+        JsonElement entry,
+        SearchFilterType filter,
+        string? source = null)
     {
         if (entry.ValueKind != JsonValueKind.Object) return null;
 
@@ -265,7 +285,11 @@ public class SearchService : ISearchService
         }
 
         string url = entry.TryGetProperty("url", out var urlElem) ? urlElem.GetString() ?? string.Empty : string.Empty;
-        if (string.IsNullOrWhiteSpace(url) || !url.StartsWith("http", StringComparison.OrdinalIgnoreCase))
+        if (filter == SearchFilterType.Tracks && source == "YouTube Music")
+        {
+            url = $"https://music.youtube.com/watch?v={Uri.EscapeDataString(id)}";
+        }
+        else if (string.IsNullOrWhiteSpace(url) || !url.StartsWith("http", StringComparison.OrdinalIgnoreCase))
         {
             url = filter == SearchFilterType.Playlists
                 ? $"https://www.youtube.com/playlist?list={id}"
@@ -276,6 +300,9 @@ public class SearchService : ISearchService
             ? SearchResultType.Playlist
             : SearchResultType.Track;
 
+        var isVideoVersion = resultType == SearchResultType.Track &&
+                             VideoVersionDetector.IsVideoVersion(title);
+
         return new SearchResultItem(
             Id: id,
             Title: title,
@@ -284,7 +311,9 @@ public class SearchService : ISearchService
             TrackCount: trackCount,
             ThumbnailUrl: thumbnail,
             Url: url,
-            ResultType: resultType
+            ResultType: resultType,
+            Source: source,
+            IsVideoVersion: isVideoVersion
         );
     }
 }

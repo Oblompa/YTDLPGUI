@@ -128,6 +128,13 @@ public partial class MainViewModel : ObservableObject
         {
             if (IsUrl(query))
             {
+                if (IsNonMusicYouTubeVideoUrl(query))
+                {
+                    StatusMessage =
+                        "Direct YouTube video links are not queued. Search for the track in YouTube Music or paste a YouTube Music track link.";
+                    return;
+                }
+
                 StatusMessage = "Inspecting URL metadata...";
                 await FetchUrlMetadataAsync(query);
                 SelectedTabIndex = 2; // Switch to Queue tab
@@ -270,12 +277,17 @@ public partial class MainViewModel : ObservableObject
         string url = GetStringProperty(entry, "webpage_url") ??
                      GetStringProperty(entry, "url") ??
                      string.Empty;
+        // Prefer YouTube Music links for queued tracks: rewrite any YouTube
+        // video URL (including plain www.youtube.com/watch) to its
+        // music.youtube.com counterpart so downloads and logs stay on the
+        // YT Music flavor. Non-YouTube absolute URLs are preserved as-is.
         if (!Uri.TryCreate(url, UriKind.Absolute, out var trackUri) ||
-            !(trackUri.Host.Equals("youtube.com", StringComparison.OrdinalIgnoreCase) ||
-              trackUri.Host.EndsWith(".youtube.com", StringComparison.OrdinalIgnoreCase)) ||
-            !trackUri.AbsolutePath.Equals("/watch", StringComparison.OrdinalIgnoreCase))
+            trackUri.Host.Equals("youtube.com", StringComparison.OrdinalIgnoreCase) ||
+            trackUri.Host.Equals("www.youtube.com", StringComparison.OrdinalIgnoreCase) ||
+            trackUri.Host.EndsWith(".youtube.com", StringComparison.OrdinalIgnoreCase) ||
+            trackUri.Host.Equals("youtu.be", StringComparison.OrdinalIgnoreCase))
         {
-            url = $"https://www.youtube.com/watch?v={Uri.EscapeDataString(id)}";
+            url = $"https://music.youtube.com/watch?v={Uri.EscapeDataString(id)}";
         }
 
         TimeSpan? duration = entry.TryGetProperty("duration", out var durationElement) &&
@@ -294,7 +306,8 @@ public partial class MainViewModel : ObservableObject
             TrackCount: null,
             ThumbnailUrl: thumbnail,
             Url: url,
-            ResultType: SearchResultType.Track);
+            ResultType: SearchResultType.Track,
+            IsVideoVersion: VideoVersionDetector.IsVideoVersion(title));
     }
 
     private static string? GetStringProperty(JsonElement element, string propertyName) =>
@@ -759,7 +772,12 @@ public partial class MainViewModel : ObservableObject
                         config,
                         progress,
                         downloadCts.Token,
-                        track.OutputFolderName);
+                        track.OutputFolderName,
+                        // Playlist rows expand into many files, so only single
+                        // tracks get the YouTube Music title/artist override.
+                        track.IsPlaylist
+                            ? null
+                            : new AudioTagOverride(track.Title, track.Artist));
                     if (result.Timing is not null)
                     {
                         downloadTimings.Add(result.Timing);
@@ -1011,6 +1029,30 @@ public partial class MainViewModel : ObservableObject
                text.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
                text.Contains("youtube.com", StringComparison.OrdinalIgnoreCase) ||
                text.Contains("youtu.be", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsNonMusicYouTubeVideoUrl(string text)
+    {
+        if (!Uri.TryCreate(text, UriKind.Absolute, out var uri) ||
+            uri.Host.Equals("music.youtube.com", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        bool isYouTubeHost =
+            uri.Host.Equals("youtube.com", StringComparison.OrdinalIgnoreCase) ||
+            uri.Host.EndsWith(".youtube.com", StringComparison.OrdinalIgnoreCase);
+        bool isShortYouTubeHost = uri.Host.Equals("youtu.be", StringComparison.OrdinalIgnoreCase);
+        if (!isYouTubeHost && !isShortYouTubeHost)
+        {
+            return false;
+        }
+
+        return isShortYouTubeHost ||
+               uri.AbsolutePath.Equals("/watch", StringComparison.OrdinalIgnoreCase) ||
+               uri.AbsolutePath.StartsWith("/shorts/", StringComparison.OrdinalIgnoreCase) ||
+               uri.AbsolutePath.StartsWith("/live/", StringComparison.OrdinalIgnoreCase) ||
+               uri.AbsolutePath.StartsWith("/embed/", StringComparison.OrdinalIgnoreCase);
     }
 
     private void UpdateAccountLibraryStatus()

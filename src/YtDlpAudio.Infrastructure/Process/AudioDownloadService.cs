@@ -30,7 +30,8 @@ public class AudioDownloadService
         AudioPipelineConfig config,
         IProgress<DownloadProgressUpdate>? progress = null,
         CancellationToken ct = default,
-        string? outputSubdirectory = null)
+        string? outputSubdirectory = null,
+        AudioTagOverride? tagOverride = null)
     {
         var totalStopwatch = Stopwatch.StartNew();
         var preparationStopwatch = Stopwatch.StartNew();
@@ -79,6 +80,29 @@ public class AudioDownloadService
             if (result.Success)
             {
                 result = VerifyOutputFile(result, effectiveConfig, existingOutputs, outputSearchOption);
+            }
+
+            if (result.Success &&
+                tagOverride is not null &&
+                config.EmbedMetadata &&
+                result.Output is string downloadedPath &&
+                File.Exists(downloadedPath))
+            {
+                // yt-dlp embeds the YouTube *video* title/artist. Overwrite the
+                // title/artist tags with the YouTube Music metadata so MP3s
+                // sourced from video uploads still show the song's real name.
+                try
+                {
+                    await RetagFileAsync(downloadedPath, tagOverride, ct);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "Retagging '{FilePath}' with YouTube Music metadata failed; keeping original tags.", downloadedPath);
+                }
             }
 
             if (!result.Success && ct.IsCancellationRequested)
@@ -274,4 +298,80 @@ public class AudioDownloadService
         }
         catch { /* best effort directory scan */ }
     }
+
+    /// <summary>
+    /// Rewrites the title/artist ID3 tags of a downloaded file using ffmpeg
+    /// stream copy (no re-encode) and swaps the file in atomically.
+    /// </summary>
+    private async Task RetagFileAsync(string filePath, AudioTagOverride tag, CancellationToken ct)
+    {
+        string title = SanitizeMetadataValue(tag.Title);
+        string? artist = string.IsNullOrWhiteSpace(tag.Artist)
+            ? null
+            : SanitizeMetadataValue(tag.Artist);
+        if (string.IsNullOrWhiteSpace(title))
+        {
+            return;
+        }
+
+        string tempPath = $"{filePath}.retag.tmp";
+        string args = $"-y -hide_banner -loglevel error -i \"{filePath}\" " +
+                      "-map_metadata 0 -c copy " +
+                      $"-metadata title=\"{title}\"" +
+                      (artist is null ? string.Empty : $" -metadata artist=\"{artist}\"") +
+                      $" \"{tempPath}\"";
+
+        using var process = new System.Diagnostics.Process
+        {
+            StartInfo = new ProcessStartInfo(_dependencyManager.FFmpegPath, args)
+            {
+                RedirectStandardError = true,
+                RedirectStandardOutput = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            }
+        };
+
+        process.Start();
+        Task<string> stderrTask = process.StandardError.ReadToEndAsync(ct);
+        await process.WaitForExitAsync(ct);
+        string stderr = await stderrTask;
+
+        if (process.ExitCode == 0 &&
+            File.Exists(tempPath) &&
+            new FileInfo(tempPath).Length > 0)
+        {
+            File.Delete(filePath);
+            File.Move(tempPath, filePath);
+            _logger.LogInformation(
+                "Retagged '{FilePath}' with YouTube Music metadata (title=\"{Title}\", artist=\"{Artist}\").",
+                filePath,
+                title,
+                artist ?? "(unchanged)");
+        }
+        else
+        {
+            try
+            {
+                if (File.Exists(tempPath))
+                {
+                    File.Delete(tempPath);
+                }
+            }
+            catch { /* best effort cleanup */ }
+
+            _logger.LogWarning(
+                "ffmpeg retag of '{FilePath}' failed with exit code {ExitCode}: {Error}",
+                filePath,
+                process.ExitCode,
+                stderr.Trim());
+        }
+    }
+
+    private static string SanitizeMetadataValue(string value) =>
+        value
+            .Replace('"', '\'')
+            .Replace('\r', ' ')
+            .Replace('\n', ' ')
+            .Trim();
 }

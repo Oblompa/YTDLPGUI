@@ -15,5 +15,6 @@ public record SearchResultItem(
     string? ThumbnailUrl,
     string Url,
     SearchResultType ResultType,
-    string? Source = null
+    string? Source = null,
+    bool IsVideoVersion = false
 );

@@ -146,7 +146,7 @@
                 <TextBox Grid.Column="0"
                          AutomationProperties.AutomationId="SearchInput"
                          Text="{Binding InputText, UpdateSourceTrigger=PropertyChanged}"
-                         ToolTip="Paste YouTube/YT Music URL or type a song, artist, or playlist title">
+                         ToolTip="Searches YouTube Music songs. Paste a YouTube Music track or playlist URL; direct YouTube video links are not queued.">
                     <TextBox.InputBindings>
                         <KeyBinding Key="Enter" Command="{Binding SubmitInputCommand}" />
                     </TextBox.InputBindings>

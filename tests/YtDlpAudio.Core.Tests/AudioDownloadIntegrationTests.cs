@@ -367,12 +367,17 @@ public class AudioDownloadIntegrationTests
 
         mockRunner.QueryMetadataHandler = (url, cookies, flat, ct) =>
         {
+            Assert.StartsWith("https://music.youtube.com/search?", url);
+            Assert.Contains("q=Bohemian%20Rhapsody", url);
+            Assert.Contains("sp=EgWKAQIIAWoKEAoQAxAEEAkQBQ%3D%3D", url);
+            Assert.True(flat);
+            Assert.Equal(20, mockRunner.LastQueryPlaylistEnd);
             string json = """
             {
                 "entries": [
                     {
                         "id": "vid123",
-                        "title": "Bohemian Rhapsody (Official Video)",
+                        "title": "Bohemian Rhapsody",
                         "uploader": "Queen",
                         "duration": 355.0,
                         "url": "https://www.youtube.com/watch?v=vid123"
@@ -390,7 +395,9 @@ public class AudioDownloadIntegrationTests
         Assert.Single(results);
         var first = results[0];
         Assert.Equal("vid123", first.Id);
-        Assert.Equal("Bohemian Rhapsody (Official Video)", first.Title);
+        Assert.Equal("Bohemian Rhapsody", first.Title);
+        Assert.Equal("https://music.youtube.com/watch?v=vid123", first.Url);
+        Assert.Equal("YouTube Music", first.Source);
 
         var cleaner = new MetadataCleaner();
         string cleanTitle = cleaner.CleanTitle(first.Title);
